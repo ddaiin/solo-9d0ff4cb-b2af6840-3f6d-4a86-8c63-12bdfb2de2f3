@@ -9,4 +9,5 @@ COPY app/ /app/
 COPY tests/ /app/tests/
 
 EXPOSE 8080
-CMD ["python", "main.py"]
+# exec 形式：docker stop 的 SIGTERM 直达 python，演练会在退出前清理连接与锁
+CMD ["python", "-u", "main.py"]

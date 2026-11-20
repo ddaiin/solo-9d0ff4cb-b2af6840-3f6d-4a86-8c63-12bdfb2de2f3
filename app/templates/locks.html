@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Advisory Lock 锁范围演练 · PostgreSQL</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #1f2430; --muted: #6b7280;
+    --line: #e3e6ea; --accent: #2563eb;
+    --ok: #15803d; --ok-bg: #dcfce7;
+    --warn: #b45309; --warn-bg: #fef3c7;
+    --bad: #b91c1c; --bad-bg: #fee2e2;
+    --neutral: #4b5563; --neutral-bg: #e5e7eb;
+    --tx: #7c3aed; --sess: #0d9488; --waiter: #b45309;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { padding: 18px 24px 6px; }
+  header h1 { font-size: 20px; margin: 0 0 4px; }
+  header p { margin: 0; color: var(--muted); max-width: 1000px; }
+  header a { color: var(--accent); }
+  main { padding: 12px 24px 40px; max-width: 1180px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+           padding: 14px 16px; margin-bottom: 16px; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 6px;
+           padding: 7px 16px; font-size: 14px; cursor: pointer; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.secondary { background: #fff; color: var(--accent); border: 1px solid var(--accent); }
+  button.danger { background: #fff; color: var(--bad); border: 1px solid var(--bad); }
+  input[type=number] { padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px;
+                       width: 120px; }
+  .hint { color: var(--muted); font-size: 12.5px; }
+  .hint code, code.inline { background: #eef1f5; border-radius: 4px; padding: 1px 5px;
+             font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  .badge { display: inline-block; border-radius: 999px; padding: 1px 10px; font-size: 12px;
+           font-weight: 600; white-space: nowrap; }
+  .badge.ok { color: var(--ok); background: var(--ok-bg); }
+  .badge.warn { color: var(--warn); background: var(--warn-bg); }
+  .badge.bad { color: var(--bad); background: var(--bad-bg); }
+  .badge.neutral { color: var(--neutral); background: var(--neutral-bg); }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+           gap: 12px; margin-bottom: 16px; }
+  .card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px;
+          background: var(--panel); border-top-width: 4px; }
+  .card.tx { border-top-color: var(--tx); }
+  .card.session { border-top-color: var(--sess); }
+  .card.waiter { border-top-color: var(--waiter); }
+  .card h3 { margin: 0 0 2px; font-size: 15px; }
+  .card .sub { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-size: 13px; }
+  .kv dt { color: var(--muted); white-space: nowrap; }
+  .kv dd { margin: 0; word-break: break-word; }
+  .mono { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { border: 1px solid var(--line); padding: 5px 8px; text-align: left;
+           vertical-align: top; font-size: 12.5px; }
+  th { background: #f1f3f6; font-weight: 600; }
+  .sess { font-weight: 700; }
+  .sess.TX { color: var(--tx); } .sess.SESSION { color: var(--sess); }
+  .sess.WAITER { color: var(--waiter); } .sess.SYS { color: var(--muted); }
+  .err { color: var(--bad); } .muted { color: var(--muted); }
+  .error-banner { background: var(--bad-bg); color: var(--bad); border: 1px solid var(--bad);
+                  border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; }
+  .note-banner { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn);
+                 border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; }
+  .ok-banner { background: var(--ok-bg); color: var(--ok); border: 1px solid var(--ok);
+               border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; }
+  h2.sec { font-size: 16px; margin: 0 0 8px; display: flex; align-items: center;
+           gap: 10px; flex-wrap: wrap; }
+  #clock { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .verdict { font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Advisory Lock 锁范围演练</h1>
+  <p>三条连接申请同一个任务号：<b>事务级</b>（<code class="inline">pg_advisory_xact_lock</code>，事务打开期间持有）、
+     <b>会话级</b>（<code class="inline">pg_advisory_lock</code>，与事务无关）、
+     <b>带时限的等待者</b>（<code class="inline">statement_timeout</code> + <code class="inline">pg_advisory_lock</code>）。
+     页面可以回滚持锁事务并继续观察；两种锁的释放时刻、等待者是否获锁都会逐条记录。
+     <a href="/">← 回到并发写入观测台</a></p>
+</header>
+<main>
+  <section class="panel">
+    <div class="row" style="margin-top:0">
+      <label for="key"><b>任务号：</b></label>
+      <input id="key" type="number" step="1" value="{{ default_key }}">
+      <label for="wait"><b>等待者申请时限（秒）：</b></label>
+      <input id="wait" type="number" min="{{ min_wait }}" max="{{ max_wait }}" step="1"
+             value="{{ default_wait }}">
+      <button type="button" id="start">开始试跑</button>
+      <button type="button" class="secondary" id="end" disabled>结束试跑</button>
+      <span id="clock" class="mono"></span>
+    </div>
+    <div class="hint" style="margin-top:8px">
+      同一时刻只允许一轮试跑；开始新一轮会先结束上一轮（取消排队/等待、回滚事务、解锁会话、关闭全部连接）。
+      结束试跑时会用一条全新连接 <code>pg_try_advisory_lock</code> 验证任务号确实空闲。
+    </div>
+    <div id="msg"></div>
+  </section>
+
+  <section id="results"></section>
+
+  <section class="panel">
+    <h3 style="margin-top:0">这套演练在验证什么</h3>
+    <ul class="hint" style="margin:0; padding-left:20px">
+      <li>PostgreSQL 的 advisory lock 只有<b>一个命名空间</b>：事务级与会话级申请同一个任务号时互相冲突。
+          所以会话连接会先在事务锁后面排队；回滚事务后它才获锁，并且<b>它自己的事务回滚不会释放会话级锁</b>
+          （时间线里的“回滚后仍持锁”由 pg_locks 确认）。</li>
+      <li>第三个连接全程带时限排队；页面记录它等了多久、被谁挡住、最终获锁（获锁后立即解锁并断开）还是超时。</li>
+      <li>回滚事务 ≠ 互斥解除：等待者只有在会话级锁被显式释放、或会话连接断开/进程退出后，才可能获锁。</li>
+    </ul>
+    <h3 style="margin-bottom:4px">建议顺序</h3>
+    <ol class="hint" style="margin:0; padding-left:20px">
+      <li>开始试跑 → 事务锁持有，会话级申请排队，等待者排队（阻塞者列出两个 pid）。</li>
+      <li>“回滚持锁事务” → 事务级锁释放时刻被记录；会话连接获锁（并已回滚过自己的事务，锁仍在）；
+          等待者仍在等，阻塞者只剩会话连接。</li>
+      <li>“释放会话级锁” → 等待者获锁并记录等待时长；两种锁的释放时刻都在卡片里。</li>
+      <li>或者不释放，等时限到 → 等待者显示超时未获锁；释放会话锁后点“等待者再次申请”即可看到获锁。</li>
+      <li>“结束试跑” → 清理并用新连接验证任务号空闲；失败/超时不会把连接或锁带入下一轮。</li>
+    </ol>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let drillId = null;
+let pollTimer = null;
+let clockTimer = null;
+
+const STATUS_LABELS = {
+  idle: ["未开始", "neutral"],
+  open: ["事务打开，持锁中", "warn"],
+  committed: ["已提交，事务锁已释放", "ok"],
+  rolled_back: ["已回滚，事务锁已释放", "neutral"],
+  lost: ["锁已丢失（连接断开）", "bad"],
+  error: ["出错", "bad"],
+  connecting: ["排队中", "warn"],
+  waiting: ["排队等锁", "warn"],
+  held: ["持有会话锁", "ok"],
+  released: ["会话锁已释放", "ok"],
+  cancelled: ["已取消", "neutral"],
+  acquired: ["已获锁", "ok"],
+  timeout: ["等待超时，未获锁", "bad"],
+  unknown: ["未知", "neutral"],
+};
+const EVENT_LABELS = {
+  drill_start: "开始试跑",
+  lock_acquired: "取得锁",
+  session_waiting: "会话级申请排队",
+  session_acquired: "会话级获锁",
+  session_survives_rollback: "回滚后仍持锁（pg_locks）",
+  session_error: "会话级申请出错",
+  session_cancelled: "会话级申请已取消",
+  cancel_timeout: "取消失败（兜底关闭）",
+  locks_verified: "pg_locks 核对",
+  wait_start: "等待者申请锁",
+  waiting: "等待中（granted = false）",
+  wait_acquired: "等待者获锁",
+  wait_timeout: "等待超时",
+  wait_cancelled: "等待已取消",
+  wait_error: "等待出错",
+  lock_released: "锁释放",
+  rollback_error: "回滚失败",
+  commit_error: "提交失败",
+  lock_lost: "锁被强制释放（连接断开）",
+  start_error: "启动失败",
+  cleanup_verify: "清理验证",
+  end_start: "开始收尾",
+  end: "试跑结束",
+};
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = text;
+  return node;
+}
+function badge(status) {
+  const [text, cls] = STATUS_LABELS[status] || STATUS_LABELS.unknown;
+  return el("span", "badge " + cls, text);
+}
+function fmtTime(lock) {
+  return lock && lock.at
+    ? lock.at.slice(11, 23) + "（" + lock.at_s.toFixed(3) + "s）"
+    : "—";
+}
+function kv(dl, pairs) {
+  pairs.forEach(([k, v]) => {
+    dl.appendChild(el("dt", null, k));
+    const dd = el("dd");
+    if (v instanceof Node) dd.appendChild(v); else dd.textContent = v;
+    dl.appendChild(dd);
+  });
+}
+function msg(text, cls) {
+  $("msg").textContent = "";
+  if (text) $("msg").appendChild(el("div", cls || "error-banner", text));
+}
+function setBusy(busy) {
+  $("start").disabled = busy;
+  $("end").disabled = busy || !drillId;
+}
+
+function verdict(drill) {
+  const tx = drill.locks.transaction, se = drill.locks.session;
+  const w = drill.connections.waiter;
+  if (drill.state === "ended") return null;
+  if (tx.held && !se.held && drill.connections.session.status === "waiting") {
+    return ["事务级锁持有中；会话级申请与等待者都排在它后面（同一任务号、同一锁命名空间）。", "warn"];
+  }
+  if (!tx.held && se.held) {
+    return ["事务级锁已释放（" + (tx.reason || "") + "），但会话级锁仍在——"
+            + "等待者继续被挡住。回滚事务并不解除互斥。", "bad"];
+  }
+  if (drill.connections.session.status === "lost") {
+    return ["会话连接被断开（进程退出/服务端终止），PostgreSQL 已释放它持有的会话级锁；"
+            + "这正是“重启后会话锁也会释放”的依据。", "warn"];
+  }
+  if (!tx.held && !se.held) {
+    if (w && w.status === "waiting") return ["两种锁都已释放，等待者正在获锁。", "ok"];
+    if (w && w.status === "acquired")
+      return ["两种锁都已释放，等待者已获锁（等待 " + w.wait_s + "s）后立即解锁。", "ok"];
+    if (w && w.status === "timeout")
+      return ["两种锁已释放；等待者此前已超时未获锁，可点“等待者再次申请”验证现在能获锁。", "warn"];
+    return ["两种锁都已释放。", "ok"];
+  }
+  return ["事务级锁仍持有，会话级申请在排队。", "warn"];
+}
+
+function renderCards(drill) {
+  const wrap = el("div", "cards");
+  const tx = drill.connections.tx, se = drill.connections.session, w = drill.connections.waiter;
+
+  let c = el("div", "card tx");
+  c.appendChild(el("h3", null, "连接 1 · 事务级锁"));
+  c.appendChild(el("div", "sub", "BEGIN; SELECT pg_advisory_xact_lock(" + drill.key + ")"));
+  let dl = el("dl", "kv");
+  kv(dl, [
+    ["后端 pid", el("span", "mono", tx.pid ?? "—")],
+    ["事务状态", el("span", "mono", tx.transaction || "—")],
+    ["当前持锁", el("span", "verdict", tx.lock_held ? "是" : "否")],
+    ["状态", badge(tx.status)],
+    ["释放时刻", fmtTime(drill.locks.transaction)],
+  ]);
+  c.appendChild(dl);
+  if (drill.locks.transaction.reason)
+    c.appendChild(el("div", "hint", drill.locks.transaction.reason));
+  wrap.appendChild(c);
+
+  c = el("div", "card session");
+  c.appendChild(el("h3", null, "连接 2 · 会话级锁"));
+  c.appendChild(el("div", "sub", "SELECT pg_advisory_lock(" + drill.key + ")；随后引擎回滚该事务"));
+  dl = el("dl", "kv");
+  const waitingOn = se.waiting_on && se.waiting_on.length ? se.waiting_on.join(", ") : "—";
+  kv(dl, [
+    ["后端 pid", el("span", "mono", se.pid ?? "—")],
+    ["事务状态", el("span", "mono", se.transaction || "—")],
+    ["当前持锁", el("span", "verdict", se.lock_held ? "是" : "否")],
+    ["状态", badge(se.status)],
+    ["等待的阻塞者", el("span", "mono", se.status === "waiting" ? waitingOn : "—")],
+    ["释放时刻", fmtTime(drill.locks.session)],
+  ]);
+  c.appendChild(dl);
+  c.appendChild(el("div", "hint",
+    "会话级锁在 pg_advisory_lock 后由引擎对同一连接执行 ROLLBACK；若仍持锁，说明回滚没有释放它。"));
+  if (drill.locks.session.reason)
+    c.appendChild(el("div", "hint", drill.locks.session.reason));
+  wrap.appendChild(c);
+
+  c = el("div", "card waiter");
+  c.appendChild(el("h3", null, "连接 3 · 带时限的等待者"));
+  c.appendChild(el("div", "sub", "SET statement_timeout; SELECT pg_advisory_lock(" + drill.key + ")"));
+  dl = el("dl", "kv");
+  const elapsed = w ? (w.status === "waiting" ? (w.elapsed_s ?? 0).toFixed(1) : (w.wait_s ?? 0).toFixed(3)) : "—";
+  kv(dl, [
+    ["后端 pid", el("span", "mono", w ? w.pid : "—")],
+    ["第几次申请", w ? w.attempt : "—"],
+    ["状态", badge(w ? w.status : "unknown")],
+    ["已等待 / 时限", elapsed + "s / " + drill.wait_timeout_s + "s"],
+    ["阻塞者 pid", el("span", "mono",
+      w && w.blockers && w.blockers.length ? w.blockers.join(", ") : "—")],
+    ["是否获锁", el("span", "verdict",
+      w && w.acquired ? "是（获锁后已立即解锁）" : w ? "否" : "—")],
+  ]);
+  c.appendChild(dl);
+  if (w && w.error) c.appendChild(el("div", "err", w.error));
+  if (w && w.note) c.appendChild(el("div", "hint", w.note));
+  wrap.appendChild(c);
+  return wrap;
+}
+
+function renderEvents(events) {
+  const table = el("table");
+  const head = el("tr");
+  ["时刻", "连接", "事件", "详情"].forEach((t) => head.appendChild(el("th", null, t)));
+  table.appendChild(head);
+  events.forEach((ev) => {
+    const tr = el("tr");
+    tr.appendChild(el("td", "mono", ev.at ? ev.at.slice(11, 23) : ""));
+    tr.appendChild(el("td", "sess " + ev.session, ev.session));
+    tr.appendChild(el("td", null, EVENT_LABELS[ev.kind] || ev.kind));
+    const td = el("td");
+    if (ev.pid) td.appendChild(el("div", "mono",
+      "pid " + ev.pid + (ev.attempt ? " · 第 " + ev.attempt + " 次" : "")));
+    if (ev.blockers && ev.blockers.length)
+      td.appendChild(el("div", "mono", "阻塞者 pid " + ev.blockers.join(", ")));
+    if (ev.error) td.appendChild(el("div", "err",
+      (ev.pgcode ? ev.pgcode + " " : "") + ev.error));
+    if (ev.verified !== undefined && ev.verified !== null) {
+      td.appendChild(el("div", ev.verified ? "muted" : "err",
+        ev.verified ? "✔ pg_locks 已确认" : "✘ 未能确认"));
+    }
+    if (ev.detail) td.appendChild(el("div", "muted", ev.detail));
+    tr.appendChild(td);
+    table.appendChild(tr);
+  });
+  return table;
+}
+
+function render(drill) {
+  if (!drill) return;
+  drillId = drill.drill_id;
+  const box = $("results");
+  box.textContent = "";
+  const ended = drill.state === "ended";
+
+  const head = el("div", "panel");
+  const h2 = el("h2", "sec");
+  h2.appendChild(el("span", null, "任务号 " + drill.key));
+  h2.appendChild(el("span", "badge " + (ended ? "neutral" : "ok"),
+                    ended ? "已结束" : "进行中"));
+  h2.appendChild(el("span", "muted",
+    "时限 " + drill.wait_timeout_s + "s · 已运行 " + drill.duration_s + "s · " + drill.drill_id));
+  head.appendChild(h2);
+
+  if (drill.error) head.appendChild(el("div", "error-banner", drill.error));
+  if (drill.end_reason)
+    head.appendChild(el("div", "note-banner", "结束原因：" + drill.end_reason));
+
+  if (!ended) {
+    const [text, cls] = verdict(drill) || ["", "neutral"];
+    head.appendChild(el("div",
+      cls === "bad" ? "error-banner" : cls === "warn" ? "note-banner" : "ok-banner", text));
+  } else if (drill.cleanup) {
+    head.appendChild(el("div", drill.cleanup.verified ? "ok-banner" : "error-banner",
+      (drill.cleanup.verified ? "✔ " : "✘ ") + drill.cleanup.detail
+      + "（验证时刻 " + (drill.cleanup.at || "").slice(11, 23) + "）"));
+  }
+  box.appendChild(head);
+
+  box.appendChild(renderCards(drill));
+
+  const acts = el("div", "row");
+  const mk = (label, action, cls, enabled) => {
+    const b = el("button", cls || "secondary", label);
+    b.disabled = !enabled;
+    b.addEventListener("click", () => doAction(action));
+    return b;
+  };
+  acts.appendChild(mk("回滚持锁事务", "rollback_tx", "secondary",
+                      !ended && drill.connections.tx.status === "open"));
+  acts.appendChild(mk("提交持锁事务", "commit_tx", "secondary",
+                      !ended && drill.connections.tx.status === "open"));
+  acts.appendChild(mk("释放会话级锁", "release_session", "secondary",
+                      !ended && drill.connections.session.status === "held"));
+  acts.appendChild(mk("等待者再次申请", "retry_waiter", "secondary",
+                      !ended && w_not_waiting(drill)));
+  acts.appendChild(mk("结束试跑（清理并验证）", "end", "danger", !ended));
+  if (ended) acts.appendChild(el("span", "hint", "本轮已结束；点上方“开始试跑”开新一轮。"));
+  box.appendChild(acts);
+
+  const tl = el("div", "panel");
+  tl.appendChild(el("h3", "sec", "时间线"));
+  tl.appendChild(renderEvents(drill.events));
+  box.appendChild(tl);
+}
+
+function w_not_waiting(drill) {
+  const w = drill.connections.waiter;
+  return !w || w.status !== "waiting";
+}
+
+async function doAction(action) {
+  if (!drillId) return;
+  msg("");
+  document.querySelectorAll("#results button").forEach((b) => (b.disabled = true));
+  try {
+    const resp = await fetch("/api/locks/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ drill_id: drillId, action: action }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      msg(data.error || ("HTTP " + resp.status));
+      await refresh();
+      return;
+    }
+    render(data);
+    if (data.state === "ended") stopPolling();
+  } catch (e) {
+    msg(String(e));
+  }
+}
+
+async function refresh() {
+  try {
+    const resp = await fetch("/api/locks/state?drill_id=" + encodeURIComponent(drillId || ""));
+    const data = await resp.json();
+    if (data.drill) {
+      render(data.drill);
+      if (data.drill.state === "ended") stopPolling();
+    }
+  } catch (e) { /* 下次再试 */ }
+}
+
+function startPolling() {
+  stopPolling();
+  pollTimer = setInterval(refresh, 500);
+}
+function stopPolling() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = null;
+}
+
+async function start() {
+  msg("");
+  setBusy(true);
+  stopPolling();
+  try {
+    const resp = await fetch("/api/locks/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        key: Number($("key").value),
+        wait_timeout_s: Number($("wait").value),
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      msg(data.error || ("HTTP " + resp.status));
+      return;
+    }
+    render(data);
+    startPolling();
+  } catch (e) {
+    msg(String(e));
+  } finally {
+    setBusy(false);
+    $("end").disabled = !drillId;
+  }
+}
+
+async function end() {
+  if (!drillId) return;
+  await doAction("end");
+}
+
+async function tickClock() {
+  try {
+    const resp = await fetch("/api/locks/state");
+    const data = await resp.json();
+    if (data.drill && data.drill.state === "running") {
+      $("clock").textContent = "进行中 · " + data.drill.duration_s + "s";
+    } else {
+      $("clock").textContent = "";
+    }
+  } catch (e) { $("clock").textContent = ""; }
+}
+
+$("start").addEventListener("click", start);
+$("end").addEventListener("click", end);
+setInterval(tickClock, 1000);
+
+// 页面加载时如果已有一轮在跑（例如刷新），直接接上
+(async () => {
+  try {
+    const resp = await fetch("/api/locks/state");
+    const data = await resp.json();
+    if (data.drill && data.drill.state === "running") {
+      render(data.drill);
+      startPolling();
+    }
+  } catch (e) { /* 忽略 */ }
+})();
+</script>
+</body>
+</html>

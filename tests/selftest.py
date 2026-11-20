@@ -8,9 +8,13 @@
 """
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
 
+import psycopg2  # noqa: E402
+
+from advisory_engine import DrillManager  # noqa: E402
 from engine import run_experiment  # noqa: E402
 from presets import PRESETS  # noqa: E402
 from script_parser import ScriptError, parse_script  # noqa: E402
@@ -161,12 +165,184 @@ COMMIT;"""
     check("未命中任何行，余额不变（1000）", bal == 1000, f"got {bal}")
 
 
+# ---------------------------------------------------------------------------
+# advisory lock 锁范围演练
+
+
+def _wait_for(predicate, limit=5.0):
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.05)
+    return predicate()
+
+
+def _external_lock_free(key):
+    """独立连接：任务号是否空闲（不看演练自己的控制连接）。"""
+    conn = psycopg2.connect(**conninfo())
+    conn.autocommit = True
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT pg_try_advisory_lock(%s)", (key,))
+        got = bool(cur.fetchone()[0])
+        if got:
+            cur.execute("SELECT pg_advisory_unlock(%s)", (key,))
+        cur.close()
+        return got
+    finally:
+        conn.close()
+
+
+def _events(drill, kind=None, session=None):
+    return [e for e in drill["events"]
+            if (kind is None or e["kind"] == kind)
+            and (session is None or e["session"] == session)]
+
+
+def test_advisory_scopes():
+    print("== advisory lock：事务级 vs 会话级，回滚不解除会话锁 ==")
+    mgr = DrillManager()
+    try:
+        drill = mgr.start(conninfo(), 914201, 6.0)
+        check("试跑启动后处于进行中", drill["state"] == "running", str(drill.get("error")))
+        check("事务级锁已持有", drill["locks"]["transaction"]["held"] is True, str(drill["locks"]))
+        check("会话级申请排队在事务锁之后（同一任务号互相冲突）",
+              drill["connections"]["session"]["status"] == "waiting",
+              str(drill["connections"]["session"]))
+        check("等待者已申请且在等待",
+              _wait_for(lambda: (mgr.state(drill["drill_id"])["drill"]
+                                 ["connections"]["waiter"]["status"] == "waiting")),
+              str(drill["connections"]["waiter"]))
+
+        # 回滚持锁事务：只有事务级锁释放；会话级申请随即获锁，等待者仍被挡住
+        drill = mgr.action(drill["drill_id"], "rollback_tx")
+        check("回滚后事务级锁已释放", drill["locks"]["transaction"]["held"] is False)
+        check("回滚记录释放时刻", drill["locks"]["transaction"]["at"] is not None)
+        check("会话级申请在事务回滚后获锁",
+              _wait_for(lambda: mgr.state(drill["drill_id"])["drill"]
+                        ["connections"]["session"]["lock_held"] is True),
+              str(drill["connections"]["session"]))
+        drill = mgr.state(drill["drill_id"])["drill"]
+        check("会话连接自己的事务已回滚，但会话锁仍持有",
+              drill["connections"]["session"]["transaction"] == "idle"
+              and drill["connections"]["session"]["lock_held"] is True,
+              str(drill["connections"]["session"]))
+        check("时间线确认“回滚后仍持锁（pg_locks）”",
+              any(e.get("verified") is True
+                  for e in _events(drill, "session_survives_rollback")))
+        time.sleep(0.4)  # 给等待者一点时间：事务锁没了也不该获锁
+        waiter = mgr.state(drill["drill_id"])["drill"]["connections"]["waiter"]
+        check("事务锁释放后等待者仍在等（会话锁仍在）", waiter["status"] == "waiting",
+              str(waiter))
+        check("等待者阻塞者只剩会话连接 pid",
+              drill["connections"]["session"]["pid"] in (waiter["blockers"] or []),
+              str(waiter))
+
+        # 释放会话级锁 → 等待者获锁
+        drill = mgr.action(drill["drill_id"], "release_session")
+        check("释放会话级锁后不再持锁", drill["locks"]["session"]["held"] is False)
+        check("会话锁释放时刻已记录", drill["locks"]["session"]["at"] is not None)
+        acquired = _wait_for(lambda: (lambda w: w if w["status"] == "acquired" else None)(
+            mgr.state(drill["drill_id"])["drill"]["connections"]["waiter"]))
+        check("会话锁释放后等待者获锁", bool(acquired),
+              str(mgr.state(drill["drill_id"])["drill"]["connections"]["waiter"]))
+        check("等待者记录了等待时长", bool(acquired and acquired["wait_s"] and acquired["wait_s"] > 0),
+              str(acquired))
+        drill = mgr.state(drill["drill_id"])["drill"]
+        check("两种锁的释放时刻都可见",
+              drill["locks"]["transaction"]["at"] and drill["locks"]["session"]["at"])
+
+        # 结束试跑 → 全新连接验证任务号空闲
+        drill = mgr.action(drill["drill_id"], "end")
+        check("结束试跑后清理验证通过", drill["cleanup"]["verified"] is True,
+              str(drill["cleanup"]))
+        check("结束试跑后独立连接可拿到任务号", _external_lock_free(914201))
+    finally:
+        mgr.shutdown()
+
+
+def test_advisory_timeout_and_cleanup():
+    print("== advisory lock：等待超时 + 结束试跑清理 ==")
+    mgr = DrillManager()
+    try:
+        drill = mgr.start(conninfo(), 914202, 1.0)
+        _wait_for(lambda: (mgr.state(drill["drill_id"])["drill"]
+                           ["connections"]["waiter"]["status"] == "timeout"), limit=5.0)
+        drill = mgr.state(drill["drill_id"])["drill"]
+        waiter = drill["connections"]["waiter"]
+        check("等待者在时限内未获锁（timeout）", waiter["status"] == "timeout", str(waiter))
+        check("时间线出现 57014 取消", any(e.get("pgcode") == "57014"
+                                            for e in _events(drill, "wait_timeout")))
+        check("超时后事务级锁仍持有（等待者超时不改变持锁状态）",
+              drill["locks"]["transaction"]["held"] is True)
+
+        # 待试跑被结束：两种锁都释放，等待者连接关闭，任务号空闲
+        drill = mgr.action(drill["drill_id"], "end")
+        check("结束试跑后台账显示两种锁都不再持有",
+              drill["locks"]["transaction"]["held"] is False
+              and drill["locks"]["session"]["held"] is False,
+              str(drill["locks"]))
+        check("结束试跑后任务号空闲（新连接验证）", drill["cleanup"]["verified"] is True,
+              str(drill["cleanup"]))
+
+        # 失败分支：启动后立即结束，另一轮马上开始，不应被上一轮卡住
+        drill2 = mgr.start(conninfo(), 914203, 5.0)
+        check("新一轮能立即开始（上一轮已被彻底结束）", drill2["state"] == "running",
+              str(drill2.get("error")))
+        mgr.action(drill2["drill_id"], "end")
+        check("新一轮结束后任务号空闲", _external_lock_free(914203))
+    finally:
+        mgr.shutdown()
+
+
+def test_advisory_restart_release():
+    print("== advisory lock：会话断开（模拟重启）后锁释放 ==")
+    mgr = DrillManager()
+    key = 914204
+    try:
+        drill = mgr.start(conninfo(), key, 10.0)
+        drill = mgr.action(drill["drill_id"], "rollback_tx")
+        _wait_for(lambda: mgr.state(drill["drill_id"])["drill"]
+                  ["connections"]["session"]["lock_held"] is True)
+        drill = mgr.state(drill["drill_id"])["drill"]
+        sess_pid = drill["connections"]["session"]["pid"]
+        check("断开前会话级锁由 pg_locks 确认持有", drill["locks"]["session"]["held"] is True)
+
+        # 模拟进程被杀/容器重启：在服务端终止会话连接
+        conn = psycopg2.connect(**conninfo())
+        conn.autocommit = True
+        cur = conn.cursor()
+        cur.execute("SELECT pg_terminate_backend(%s)", (sess_pid,))
+        check("服务端终止会话连接成功", cur.fetchone()[0] is True)
+        cur.close()
+        conn.close()
+
+        drill = _wait_for(lambda: (lambda d: d if not d["locks"]["session"]["held"] else None)(
+            mgr.state(drill["drill_id"])["drill"]), limit=4.0)
+        check("连接断开后会话级锁被 PostgreSQL 释放", bool(drill),
+              str(mgr.state(drill["drill_id"])["drill"]["locks"]["session"]))
+        check("页面时间线记录锁被强制释放",
+              any(e["kind"] == "lock_lost" for e in _events(drill, session="SESSION")))
+        drill = mgr.state(drill["drill_id"])["drill"]
+        check("会话断开后独立连接可拿到任务号", _external_lock_free(key))
+        drill = mgr.action(drill["drill_id"], "end")
+        check("结束试跑后清理验证通过", drill["cleanup"]["verified"] is True,
+              str(drill["cleanup"]))
+    finally:
+        mgr.shutdown()
+
+
 def main():
     test_parser()
     test_write_skew()
     test_lock_wait()
     test_timeout_and_rerun()
     test_no_block_branch()
+    test_advisory_scopes()
+    test_advisory_timeout_and_cleanup()
+    test_advisory_restart_release()
     print()
     if FAILURES:
         print(f"共 {len(FAILURES)} 项失败：")

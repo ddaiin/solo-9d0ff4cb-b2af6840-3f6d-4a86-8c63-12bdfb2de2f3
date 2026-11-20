@@ -1,6 +1,12 @@
-# 并发写入观测台（隔离级别沙箱）
+# 并发写入观测台（隔离级别沙箱 + advisory lock 锁范围演练）
 
-给数据库工程师的一个小工具：在改隔离级别之前，先看看**同一组并发写入**在不同隔离级别下会留下什么数据。
+给数据库工程师的一个小工具：在改隔离级别之前，先看看**同一组并发写入**在不同隔离级别下会留下什么数据；
+在依赖 advisory lock 之前，先用三条连接确认**事务级 / 会话级锁的持有与释放范围**。
+
+- `/`：隔离级别沙箱（两个会话 A、B，READ COMMITTED 与 SERIALIZABLE 各跑一轮）；
+- `/locks`：advisory lock 锁范围演练（见下文）。
+
+## 并发写入观测台
 
 两个会话（A、B）按可编辑的脚本交错执行 SQL。同一组脚本、同一份初始数据，分别在
 **READ COMMITTED** 和 **SERIALIZABLE** 下各跑一轮，页面上并排展示：
@@ -23,13 +29,40 @@
 
 ```bash
 docker compose up --build
-# 打开 http://localhost:8080
+# 打开 http://localhost:8080          → 隔离级别沙箱
+# 打开 http://localhost:8080/locks    → advisory lock 锁范围演练
 ```
 
 `web` 依赖 `db` 的健康检查，数据库就绪后页面即可用。端口默认 `127.0.0.1:8080`
 （本工具不做任何鉴权，会原样执行你贴的 SQL，请勿暴露到公共网络）。
 
-## 页面与脚本语法
+## Advisory lock 锁范围演练（`/locks`）
+
+值班 DBA 的疑问：事务回滚之后，互斥到底解除了没有？这个页面用三条连接对**同一个任务号**做实验：
+
+| 连接 | 申请方式 | 观察点 |
+| --- | --- | --- |
+| 1 事务级 | `BEGIN; SELECT pg_advisory_xact_lock(key)`，事务保持打开 | 回滚/提交后锁是否释放、释放时刻 |
+| 2 会话级 | `SELECT pg_advisory_lock(key)`，随后引擎对该事务 `ROLLBACK` | 自己的事务回滚后锁是否仍在 |
+| 3 等待者 | `SET statement_timeout=N; SELECT pg_advisory_lock(key)` | 等了多久、阻塞者是谁、获锁还是超时 |
+
+页面按钮：**回滚持锁事务**（可回滚后继续观察）、**提交持锁事务**、**释放会话级锁**、
+**等待者再次申请**、**结束试跑（清理并验证）**。时间线记录两种锁各自的释放时刻，
+以及等待者是否获锁。核心结论：
+
+- PostgreSQL 的 advisory lock 只有**一个命名空间**，同一任务号下事务级与会话级互相冲突，
+  因此会话连接先在事务锁后面排队，事务锁释放后才获锁——页面不会伪造“两把锁同时持有”；
+- **回滚持有事务级锁的事务只释放事务级锁**；会话级锁与事务无关，连它自己的 `ROLLBACK`
+  都不会释放它（时间线用 `pg_locks` 确认），只有显式 `pg_advisory_unlock` 或连接断开才释放；
+- 等待者获锁后立即 `pg_advisory_unlock` 并关闭连接，不会把锁带进下一轮；
+- **结束试跑**：取消等待/排队的申请 → 回滚事务 → 解锁会话 → 关闭全部连接 →
+  用一条全新连接 `pg_try_advisory_lock(key)` 验证任务号空闲；
+- **重启**：`SIGTERM` 先清理再退出，容器停止/进程退出时内核关闭连接，
+  PostgreSQL 会释放该会话的全部 advisory lock（自测用 `pg_terminate_backend` 模拟）；
+- 开始新试跑会先彻底结束上一轮，**超时或失败不会把连接或锁带进下一轮**；
+  启动时若发现任务号已被外部连接占用会直接报错，不会误用别人的锁。
+
+## 并发写入观测台的页面与脚本语法
 
 页面上三段可编辑内容：
 
@@ -73,7 +106,8 @@ COMMIT;
 ## 自测
 
 栈起来之后，在容器里跑端到端自测（覆盖：写偏斜两种结局、锁等待的阻塞确认与解除、
-超时回滚、超时后重跑、blocked 模式未阻塞分支、脚本解析器）：
+超时回滚、超时后重跑、blocked 模式未阻塞分支、脚本解析器；以及 advisory lock 的
+事务级/会话级范围、回滚释放、等待超时、结束试跑清理、会话断开后释放）：
 
 ```bash
 docker compose up -d --build
@@ -96,8 +130,10 @@ PGHOST=... PGDATABASE=... PGUSER=... PGPASSWORD=... python tests/selftest.py
 - 事务结局以服务器命令标签为准：`COMMIT` 一个已失败的事务时 PostgreSQL 实际返回
   `ROLLBACK`，页面会如实显示为回滚；`40001` / `40P01` 记为“已中止”。
 - `app/script_parser.py`：`@A complete` / `@B blocked` 头部解析，带行号报错。
-- `app/main.py`：Flask 页面与 `/api/run`。所有请求共用一个沙箱库，同一时刻只允许
-  一轮实验在跑（其余请求收到 409）。
+- `app/advisory_engine.py`：锁范围演练引擎（三条连接 + 控制连接）。所有持锁/释放结论
+  以 `pg_locks` 为准，收尾用全新连接验证；`app/templates/locks.html` 是演练页面。
+- `app/main.py`：Flask 页面与 API（`/api/run`、`/api/locks/start|action|state`）。
+  所有请求共用一个沙箱库，同一时刻只允许一轮实验；`SIGTERM` 会先结束试跑再退出。
 - `tests/selftest.py`：上面的端到端自测。
 
 ## 限制与说明
@@ -106,4 +142,5 @@ PGHOST=... PGDATABASE=... PGUSER=... PGPASSWORD=... python tests/selftest.py
 - 引擎**不会**自动重试 40001（重试策略属于应用层，可在脚本里自行表达）；
 - 单步可含多条语句，但只展示最后一条的结果；
 - 初始数据 SQL 在 `postgres` 超级用户下执行，能力不设限——这是本地沙箱，不是多租户服务；
+- advisory lock 演练同一时刻只允许一轮，任务号是全库共享的：请勿在业务库上试跑；
 - 数据不持久化：每轮重置，容器删除即清空。

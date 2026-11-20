@@ -25,6 +25,9 @@ services:
       PORT: "8080"
     ports:
       - "127.0.0.1:8080:8080"
+    # 让 SIGTERM 直达 Python（而不是被 shell 吞掉）：锁范围演练会在退出前清理连接
+    init: true
+    stop_grace_period: 15s
     depends_on:
       db:
         condition: service_healthy
